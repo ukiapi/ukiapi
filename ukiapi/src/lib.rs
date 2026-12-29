@@ -2,6 +2,7 @@ pub mod auth;
 pub mod background_tasks;
 pub mod body;
 pub mod connection;
+pub mod crypto;
 pub mod dependencies;
 pub mod docs;
 pub mod extract;
@@ -20,6 +21,8 @@ pub mod routing;
 pub mod server;
 pub mod static_files;
 pub mod test_client;
+#[cfg(feature = "tls")]
+pub mod tls;
 pub mod tower;
 pub mod upload;
 pub mod utils;
@@ -38,6 +41,10 @@ pub use ws::{Message, WebSocket, WebSocketUpgrade};
 pub use auth::{decode_jwt, encode_jwt, HTTPBearer, JWTAuth, OAuth2PasswordBearer};
 pub use background_tasks::BackgroundTasks;
 pub use connection::HTTPConnection;
+pub use crypto::{
+    decode_jwt_legacy_hs256, AuthError, HmacKey, JwtAlgorithm, JwtKeyring, TokenSigner,
+    TokenVerifier,
+};
 pub use dependencies::{security, Dependency, Depends, Security};
 pub use env_logger;
 pub use extract::{Path, Request, State};
@@ -51,6 +58,8 @@ pub use responses::{
 };
 pub use routing::{APIRouter, Routable, Route, Router, RouterBuilder, UkiApi};
 pub use test_client::TestClient;
+#[cfg(feature = "tls")]
+pub use tls::TlsConfig;
 pub use upload::UploadFile;
 pub use utils::jsonable_encoder;
 
@@ -118,4 +127,37 @@ macro_rules! routes {
 /// Helper to generate a JSON schema for a type.
 pub fn schema_for<T: schemars::JsonSchema>() -> serde_json::Value {
     serde_json::to_value(schemars::schema_for!(T)).unwrap()
+}
+
+/// Serve over HTTPS with post-quantum hybrid TLS 1.3 (feature `tls`):
+/// `X25519MLKEM768` preferred, classical fallback. Reads `UKIAPI_HOST` /
+/// `UKIAPI_PORT` like [`serve`], plus `UKIAPI_TLS_CERT` / `UKIAPI_TLS_KEY`
+/// PEM paths. Plain [`serve`] remains for proxy-terminated deployments.
+#[cfg(feature = "tls")]
+pub async fn serve_tls(router: Router<()>, tls: TlsConfig) {
+    env_logger::init();
+    let host = std::env::var("UKIAPI_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let port = std::env::var("UKIAPI_PORT").unwrap_or_else(|_| "3000".into());
+    let addr: std::net::SocketAddr = format!("{host}:{port}").parse().unwrap_or_else(|e| {
+        error!("Invalid bind address {host}:{port}: {e}");
+        std::process::exit(1);
+    });
+    let server_config = tls.server_config().unwrap_or_else(|e| {
+        error!("TLS configuration failed: {e}");
+        std::process::exit(1);
+    });
+    let config = axum_server::tls_rustls::RustlsConfig::from_config(server_config);
+    let handle = axum_server::Handle::new();
+    let shutdown = handle.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            shutdown.graceful_shutdown(Some(std::time::Duration::from_secs(10)));
+        }
+    });
+    info!("Listening on https://{addr} (TLS 1.3, X25519MLKEM768 preferred)");
+    axum_server::bind_rustls(addr, config)
+        .handle(handle)
+        .serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())
+        .await
+        .unwrap();
 }
