@@ -1,7 +1,7 @@
+use crate::crypto::{AuthError, HmacKey, JwtAlgorithm, JwtKeyring, TokenSigner, TokenVerifier};
 use crate::dependencies::Dependency;
 use crate::HTTPException;
 use axum::http::{header::AUTHORIZATION, request::Parts, StatusCode};
-use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{de::DeserializeOwned, Serialize};
 use std::marker::PhantomData;
 
@@ -32,36 +32,28 @@ impl HTTPBearer {
     }
 }
 
-/// Encode a JWT token with the given claims and secret.
-pub fn encode_jwt<T: Serialize>(
-    claims: &T,
-    secret: &str,
-) -> Result<String, jsonwebtoken::errors::Error> {
-    encode(
-        &Header::default(),
-        claims,
-        &EncodingKey::from_secret(secret.as_ref()),
-    )
+/// Encode a JWT with HS384 and `kid="default"`.
+///
+/// The secret must be at least 256 bits. For rotation or HS512, build a
+/// [`JwtKeyring`] and use [`TokenSigner::sign`] directly.
+pub fn encode_jwt<T: Serialize>(claims: &T, secret: &str) -> Result<String, AuthError> {
+    HmacKey::new("default", JwtAlgorithm::HS384, secret)?.sign(claims)
 }
 
-/// Decode and validate a JWT token with the given secret.
-pub fn decode_jwt<T: DeserializeOwned>(
-    token: &str,
-    secret: &str,
-) -> Result<T, jsonwebtoken::errors::Error> {
-    let validation = Validation::default();
-    decode::<T>(
-        token,
-        &DecodingKey::from_secret(secret.as_ref()),
-        &validation,
-    )
-    .map(|data| data.claims)
+/// Decode a token issued by [`encode_jwt`] (HS384, `kid="default"`).
+///
+/// Pre-migration HS256 tokens are rejected here; use
+/// [`crate::crypto::decode_jwt_legacy_hs256`] explicitly during rotation.
+pub fn decode_jwt<T: DeserializeOwned>(token: &str, secret: &str) -> Result<T, AuthError> {
+    let keyring = JwtKeyring::new(HmacKey::new("default", JwtAlgorithm::HS384, secret)?);
+    keyring.verify(token)
 }
 
 /// A dependency that extracts and validates a JWT token.
 ///
-/// It expects the secret to be in the `JWT_SECRET` environment variable,
-/// falling back to "secret" if not set.
+/// Configuration comes from the environment via [`JwtKeyring::from_env`]:
+/// `JWT_SECRET` (>=256 bits, required, no fallback), `JWT_KID`,
+/// `JWT_ALG` (`HS384`/`HS512`).
 pub struct JWTAuth<T, S = ()> {
     _marker: PhantomData<(T, S)>,
 }
@@ -75,11 +67,11 @@ where
 
     async fn resolve(parts: &mut Parts, _state: &S) -> Result<Self::Output, HTTPException> {
         let token = HTTPBearer::extract(parts)?;
-        let secret = std::env::var("JWT_SECRET").map_err(|_| {
+        let keyring = JwtKeyring::from_env().map_err(|_| {
             HTTPException::new(StatusCode::INTERNAL_SERVER_ERROR, "Server misconfiguration")
         })?;
 
-        decode_jwt(token, &secret).map_err(|e| {
+        keyring.verify(token).map_err(|e| {
             HTTPException::new(StatusCode::UNAUTHORIZED, format!("Invalid token: {}", e))
         })
     }
@@ -179,7 +171,7 @@ mod tests {
             sub: "user123".to_string(),
             exp: 9999999999, // Far future
         };
-        let secret = "test_secret";
+        let secret = "test-secret-with-at-least-32-bytes!!";
         let token = encode_jwt(&claims, secret).unwrap();
         let decoded: TestClaims = decode_jwt(&token, secret).unwrap();
         assert_eq!(decoded.sub, "user123");
@@ -192,8 +184,8 @@ mod tests {
             sub: "user123".to_string(),
             exp: 9999999999, // Far future
         };
-        let token = encode_jwt(&claims, "correct_secret").unwrap();
-        let result = decode_jwt::<TestClaims>(&token, "wrong_secret");
+        let token = encode_jwt(&claims, "correct-secret-at-least-32-bytes!").unwrap();
+        let result = decode_jwt::<TestClaims>(&token, "wrong-secret-at-least-32-bytes!!!");
         assert!(result.is_err());
     }
 
@@ -203,7 +195,7 @@ mod tests {
             sub: "test_user".to_string(),
             exp: 9999999999, // Far future
         };
-        let token = encode_jwt(&claims, "secret").unwrap();
+        let token = encode_jwt(&claims, "secret-with-at-least-32-bytes!!!!").unwrap();
         assert!(!token.is_empty());
         assert!(token.contains('.'));
     }

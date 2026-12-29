@@ -87,6 +87,25 @@ async fn main() {
 }
 ```
 
+## 🔐 Post-quantum migration (phase 1)
+
+- **TLS:** enable the `tls` feature and call `serve_tls(router, TlsConfig::from_env()?)`
+  with `UKIAPI_TLS_CERT`/`UKIAPI_TLS_KEY` PEM paths. Termination is TLS 1.3
+  only, preferring the hybrid post-quantum group `X25519MLKEM768`
+  (ML-KEM-768, FIPS 203) via rustls/aws-lc-rs, with classical
+  `X25519`/`SECP256R1` fallback. Certificates remain classical until
+  public WebPKI issues ML-DSA certificates. If TLS terminates at a
+  proxy/CDN, enable `X25519MLKEM768` there and keep plain `serve`.
+- **JWT:** new tokens are HS384 (or HS512 via `JWT_ALG`) with a `kid`
+  header; `JWT_SECRET` must be at least 256 bits and has no fallback.
+  `JwtKeyring` supports rotation (sign with the current key, verify with
+  previous keys) behind `TokenSigner`/`TokenVerifier` traits, so a
+  future ML-DSA signer can dual-run without handler changes.
+  Pre-migration HS256 tokens verify only through the explicit
+  `decode_jwt_legacy_hs256` path during the rotation window.
+- **Demo:** `cargo run -p ukiapi --features tls --example pq_demo`
+  (fictional secret, local only).
+
 ## 🏗️ Project Structure
 
 - `ukiapi`: Core library providing routing, extractors, and types.
